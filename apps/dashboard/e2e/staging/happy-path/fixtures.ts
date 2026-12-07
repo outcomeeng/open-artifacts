@@ -3,7 +3,11 @@ import { readFile } from "node:fs/promises";
 import { test as base, expect } from "@playwright/test";
 import { type Agent, mcpWithToken } from "../../real/mcp-client";
 
-export const STAGING_ORIGIN = "https://staging.open-artifacts.com";
+// OA_STAGING_ORIGIN points the suite at another deployed instance, such as a
+// fork's preview Worker; without it the suite runs against upstream's staging.
+export const STAGING_ORIGIN =
+  process.env.OA_STAGING_ORIGIN?.replace(/\/+$/, "") ||
+  "https://staging.open-artifacts.com";
 export const STAGING_MCP_URL = `${STAGING_ORIGIN}/mcp`;
 const ARTIFACT_HTML = `<!doctype html>
 <meta charset="utf-8">
