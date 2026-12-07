@@ -67,6 +67,7 @@ import {
   type StoredAgent,
   type StoredAsk,
   type StoredComment,
+  type StoredForAgent,
   type StoredIdentity,
   type StoredList,
   type StoredParticipant,
@@ -132,6 +133,7 @@ import {
   type AgentFaceRow,
   agentFacesOf,
   agentIdentityOf,
+  agentNamesOf,
   agentsBusyOn,
   type BusyLookupResult,
   busHub,
@@ -285,6 +287,28 @@ const askedByViewer = (c: StoredComment, viewer: CommentViewer): boolean => {
   if (viewer.agent === undefined) return true;
   const mine = c.author.kind === "user" ? c.author.agent : undefined;
   return matchesAsker(mine, viewer.agent);
+};
+
+/**
+ * whether `viewer` may take an answer on this ask as its `yes`:
+ * when `for` is set, only an agent `for` names, matched by identity;
+ * without `for`, unchanged (`askedByViewer`).
+ */
+const yesTargetForViewer = (
+  c: StoredComment,
+  viewer: CommentViewer,
+): boolean => {
+  if (c.ask?.for?.length) {
+    const vid = viewer.agent?.identity?.identityId;
+    return (
+      vid !== undefined &&
+      viewer.userId !== null &&
+      c.ask.for.some(
+        (p) => p.owner === viewer.userId && p.identity?.identityId === vid,
+      )
+    );
+  }
+  return askedByViewer(c, viewer);
 };
 
 /** Anonymous, guest-role, or capped to guest or restricted: never wakes an agent without an @. */
@@ -653,7 +677,8 @@ const hasAgent = (c: StoredComment): boolean =>
   !!c.mentions?.length ||
   !!c.notified?.length ||
   !!c.ask?.answer?.by.agent ||
-  !!c.ask?.to.some((p) => p.kind === "agent");
+  !!c.ask?.to.some((p) => p.kind === "agent") ||
+  !!c.ask?.for?.length;
 
 async function ctxFor(
   env: Env,
@@ -749,6 +774,7 @@ export async function currentNames(
     for (const m of c.notified ?? []) add(m.owner, m.identity?.identityId);
     for (const p of c.ask?.to ?? [])
       if (p.kind === "agent") add(p.owner, p.identity?.identityId);
+    for (const p of c.ask?.for ?? []) add(p.owner, p.identity?.identityId);
   }
   const scoped = await currentAgentFaces(env, byOwner);
   const out = new Map<string, AgentFaceRow>();
@@ -1286,6 +1312,7 @@ function userIds(c: StoredComment, into: Set<string>): void {
   if (c.askedBy) into.add(c.askedBy.userId);
   if (!c.ask) return;
   for (const p of c.ask.to) into.add(p.kind === "user" ? p.key : p.owner);
+  for (const p of c.ask.for ?? []) into.add(p.owner);
   if (c.ask.answer?.by.kind === "user") into.add(c.ask.answer.by.ref);
   if (c.ask.decider) into.add(c.ask.decider);
   for (const move of c.ask.handoffs ?? []) {
@@ -1619,20 +1646,21 @@ const commentOfRaw = (
       users.clash,
     ),
   );
-  const asked = (c.ask?.to ?? []).flatMap((p): [string, string][] =>
-    p.kind === "agent"
-      ? [
-          [
-            p.name,
-            agentName(
-              currentName(p, users),
-              users.users.get(p.owner),
-              viewer,
-              users.clash,
-            ),
-          ],
-        ]
-      : [],
+  const asked = [...(c.ask?.to ?? []), ...(c.ask?.for ?? [])].flatMap(
+    (p): [string, string][] =>
+      p.kind === "agent"
+        ? [
+            [
+              p.name,
+              agentName(
+                currentName(p, users),
+                users.users.get(p.owner),
+                viewer,
+                users.clash,
+              ),
+            ],
+          ]
+        : [],
   );
   const pairs: [string, string][] = [
     ...(c.mentions ?? []).map((m, i): [string, string] => [
@@ -1678,6 +1706,16 @@ const commentOfRaw = (
                 }
               : {}),
             to: c.ask.to.map((p) => partyView(p, viewer, users, c.createdAt)),
+            ...(c.ask.for?.length
+              ? {
+                  for: c.ask.for.map((p) =>
+                    partyView(p, viewer, users, c.createdAt),
+                  ),
+                }
+              : {}),
+            ...(c.ask.subject !== undefined
+              ? { subject: maskBody(c.ask.subject, pairs) }
+              : {}),
             ...(c.ask.confirm ? { confirm: c.ask.confirm } : {}),
             ...(c.ask.replaces ? { replaces: c.ask.replaces } : {}),
             ...(c.ask.replacedBy ? { replacedBy: c.ask.replacedBy } : {}),
@@ -1736,7 +1774,7 @@ const commentOfRaw = (
                     ...(viewer.agent &&
                     c.author.kind === "user" &&
                     c.author.ref === viewer.userId &&
-                    askedByViewer(c, viewer) &&
+                    yesTargetForViewer(c, viewer) &&
                     teammateWorkChoice(c.ask, c.author.ref)
                       ? { workChoice: true as const }
                       : {}),
@@ -1744,7 +1782,7 @@ const commentOfRaw = (
                     // #2895: own words are never a yes, on any ask.
                     yes:
                       personalPick(c, viewer.userId) &&
-                      askedByViewer(c, viewer),
+                      yesTargetForViewer(c, viewer),
                   },
                 }
               : {}),
@@ -1942,6 +1980,16 @@ const mentionsCaller = (
   });
 };
 
+/** this ask names the viewer's linked agent in `for`. */
+const forCaller = (c: StoredComment, viewer: CommentViewer): boolean => {
+  if (viewer.userId === null || !c.ask?.for?.length) return false;
+  const vid = viewer.agent?.identity?.identityId;
+  if (!vid) return false;
+  return c.ask.for.some(
+    (p) => p.owner === viewer.userId && p.identity?.identityId === vid,
+  );
+};
+
 const answeredHit = (
   c: StoredComment,
   viewer: CommentViewer,
@@ -1949,7 +1997,7 @@ const answeredHit = (
 ): boolean =>
   c.ask?.answer !== undefined &&
   after(c.ask.answer.at, since) &&
-  askedByCaller(c, viewer);
+  (askedByCaller(c, viewer) || forCaller(c, viewer));
 
 const mentionHit = (
   c: StoredComment,
@@ -2825,6 +2873,39 @@ async function resolveExtras(
         : askIn.replaces && askIn.replaces.artifactId === artifactId
           ? askIn.replaces.commentId
           : undefined;
+    // `for` names agents of the asker's own user on the roster
+    // (including a role currently held by a running agent of that user, resolved
+    // to its holder at post time), fixed to their identity in withIdentities.
+    let forAgents: StoredForAgent[] | undefined;
+    if (askIn.for) {
+      forAgents = [];
+      for (const { key } of askIn.for) {
+        const a = await find(key);
+        if (!a || a.userId !== askerId)
+          throw new ApiError(
+            "bad_request",
+            `\`for\` must name an agent of your own user on this artifact: ${key}`,
+          );
+        const isRole = roleIdFromKey(key) !== undefined;
+        const address = isRole ? a.holderAddress : a.address;
+        if (!address)
+          throw new ApiError(
+            "bad_request",
+            `\`for\` must name an agent of your own user on this artifact: ${key}`,
+          );
+        const entryKey = isRole
+          ? await agentKey(artifactId, askerId, address)
+          : a.key;
+        if (forAgents.some((p) => p.key === entryKey)) continue;
+        forAgents.push({
+          kind: "agent",
+          key: entryKey,
+          name: address.name,
+          owner: askerId,
+          namespace: address.namespace,
+        });
+      }
+    }
     // #2864: no ask needs a passkey for now, so the server sets no `confirm`.
     ask = {
       ...(askIn.shape ? { shape: askIn.shape } : {}),
@@ -2835,6 +2916,8 @@ async function resolveExtras(
       ),
       ...(askIn.recommended ? { recommended: askIn.recommended } : {}),
       to,
+      ...(forAgents?.length ? { for: forAgents } : {}),
+      ...(askIn.subject !== undefined ? { subject: askIn.subject } : {}),
       ...(decider ? { decider } : {}),
       ...(decider && askIn.decider?.reason
         ? { chosenReason: askIn.decider.reason }
@@ -3108,7 +3191,8 @@ async function deliver(
  */
 async function withIdentities(env: Env, r: Resolved): Promise<Resolved> {
   const x = r.extras;
-  if (!x || (r.agents.length === 0 && !x.held?.length)) return r;
+  if (!x || (r.agents.length === 0 && !x.held?.length && !x.ask?.for?.length))
+    return r;
   // Held agents too (#2577): their hold keeps the identity the release proves.
   const byKey = new Map<string, { userId: string; address: BusAddress }>();
   for (const { agent: a } of x.held ?? [])
@@ -3116,6 +3200,12 @@ async function withIdentities(env: Env, r: Resolved): Promise<Resolved> {
       userId: a.owner,
       address: { namespace: a.namespace, name: a.name },
     });
+  for (const p of x.ask?.for ?? [])
+    if (p.namespace)
+      byKey.set(p.key, {
+        userId: p.owner,
+        address: { namespace: p.namespace, name: p.name },
+      });
   for (const { agent: a } of r.agents) byKey.set(a.key, a);
   const keys = [...byKey.keys()];
   const found = await Promise.all(
@@ -3153,6 +3243,7 @@ async function withIdentities(env: Env, r: Resolved): Promise<Resolved> {
             ask: {
               ...x.ask,
               to: x.ask.to.map((p) => (p.kind === "agent" ? put(p) : p)),
+              ...(x.ask.for ? { for: x.ask.for.map(put) } : {}),
             },
           }
         : {}),
@@ -3459,6 +3550,67 @@ export async function askingAddress(
   const at = await agentIdentityOf(env, direct.owner, address);
   if (at?.identityId !== id.identityId) return none("name_not_theirs");
   return { ...address, identityId: id.identityId, ...originAt };
+}
+
+/**
+ * resolves the verified bus address of each agent named in
+ * `ask.for`, failing closed per agent on any miss, mismatch or hub error.
+ */
+async function forAddresses(
+  env: Env,
+  artifactId: string,
+  threadId: string,
+  ownerId: string,
+  forAgents: readonly StoredForAgent[],
+  askedAt?: string,
+): Promise<AskerAddress[]> {
+  const origin = askedAt ? Date.parse(askedAt) : Number.NaN;
+  const originAt = Number.isFinite(origin) ? { originAt: origin } : {};
+  const valid = forAgents.filter(
+    (
+      p,
+    ): p is StoredForAgent & { identity: StoredIdentity; namespace: string } =>
+      p.owner === ownerId && !!p.identity?.identityId && !!p.namespace,
+  );
+  if (valid.length === 0) return [];
+  const names = await agentNamesOf(
+    env,
+    ownerId,
+    valid.map((p) => p.identity.identityId),
+  );
+  const out: AskerAddress[] = [];
+  for (const p of valid) {
+    const id = p.identity.identityId;
+    const current = names.get(id);
+    if (!current) {
+      logInfo("ask_for_unresolved", {
+        artifactId,
+        threadId,
+        reason: "no_current_name",
+      });
+      continue;
+    }
+    const address = { namespace: p.namespace, name: current };
+    if (!BusAddressSchema.safeParse(address).success) {
+      logInfo("ask_for_unresolved", {
+        artifactId,
+        threadId,
+        reason: "bad_address",
+      });
+      continue;
+    }
+    const at = await agentIdentityOf(env, p.owner, address);
+    if (at?.identityId !== id) {
+      logInfo("ask_for_unresolved", {
+        artifactId,
+        threadId,
+        reason: "name_not_theirs",
+      });
+      continue;
+    }
+    out.push({ ...address, identityId: id, ...originAt });
+  }
+  return out;
 }
 
 /** #2733: lets go of the holds a reply took up front; retried once. False when it failed (they stay held: masked, undelivered). Logs a fixed event, no content. Never throws. */
@@ -4072,7 +4224,17 @@ export async function answerAsk(
     !unchanged &&
     c.author.kind === "user" &&
     (decided || (!ask.shape && !stored))
-  )
+  ) {
+    const targets = c.ask?.for?.length
+      ? await forAddresses(
+          env,
+          artifactId,
+          threadId,
+          c.author.ref,
+          c.ask.for,
+          c.createdAt,
+        )
+      : await askingAddress(env, artifactId, threadId, c.author, c.createdAt);
     await inBackground(
       after.ctx,
       notifyAskPick(
@@ -4082,7 +4244,7 @@ export async function answerAsk(
         threadId,
         commentId,
         c.author.ref,
-        await askingAddress(env, artifactId, threadId, c.author, c.createdAt),
+        targets,
         !ask.shape &&
           who.kind === "user" &&
           who.id === c.author.ref &&
@@ -4104,8 +4266,10 @@ export async function answerAsk(
             ? "signed_off"
             : "answered",
         decided ? c.ask?.answer?.at : undefined,
+        c.ask?.subject,
       ),
     );
+  }
   return commentView(env, c, viewer);
 }
 

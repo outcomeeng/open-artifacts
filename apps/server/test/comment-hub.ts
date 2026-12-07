@@ -14,12 +14,26 @@ export type HubAgent = {
   owner: string;
   /** "away": closed, the bus still lists it. Default "live". */
   state?: "live" | "away";
+  /** Whether the session is running (`live = 1`). Default true. */
+  running?: boolean;
   /** #3143: the role the session holds; an away session stays listed only with one. */
   role?: string;
+  /** Role id when the session holds a role. */
+  roleId?: string;
+};
+
+export type HubRole = {
+  id: string;
+  owner: string;
+  namespace: string;
+  name: string;
+  agentId: string | null;
+  vacant?: boolean;
 };
 
 export class FakeHubs {
   agents = new Map<string, HubAgent>();
+  roles = new Map<string, HubRole>();
   mode: "ok" | "hang" | "fail" = "ok";
   /** #3610: a cold hub: this many of the next namesOf calls hang (past the lookup bound), then it answers. */
   coldNames = 0;
@@ -32,6 +46,11 @@ export class FakeHubs {
     this.agents.set(a.identityId, a);
     return a;
   }
+  /** Registers (or updates) a role and returns it. */
+  setRole(r: HubRole): HubRole {
+    this.roles.set(r.id, r);
+    return r;
+  }
   /** A fresh env whose BUS_HUB is this table. */
   env(): Env {
     const guard = async <T>(v: T): Promise<T> => {
@@ -42,8 +61,10 @@ export class FakeHubs {
     const hubOf = (hubName: string) => {
       const mine = () =>
         [...this.agents.values()].filter((a) => `bus:${a.owner}` === hubName);
+      const myRoles = () =>
+        [...this.roles.values()].filter((r) => `bus:${r.owner}` === hubName);
       return {
-        snapshot: async () => {
+        snapshot: async (opts?: { away?: boolean; roles?: boolean }) => {
           this.asked.push("snapshot");
           if (this.coldSnapshots > 0) {
             this.coldSnapshots--;
@@ -60,11 +81,30 @@ export class FakeHubs {
               machineLabel: "m",
               global: false,
               state: a.state ?? "live",
-              running: true,
+              running: a.running ?? true,
               ...(a.role ? { role: a.role } : {}),
+              ...(a.roleId ? { roleId: a.roleId } : {}),
               since: null,
               updatedAt: new Date().toISOString(),
             })),
+            ...(opts?.roles
+              ? {
+                  roles: myRoles().map((r) => {
+                    const holder = r.agentId
+                      ? this.agents.get(r.agentId)
+                      : undefined;
+                    return {
+                      id: r.id,
+                      namespace: r.namespace,
+                      name: r.name,
+                      agentId: r.agentId,
+                      holderName: holder?.name ?? null,
+                      vacant: r.vacant ?? (!holder || holder.running === false),
+                      setAt: new Date().toISOString(),
+                    };
+                  }),
+                }
+              : {}),
           };
         },
         namesOf: (ids: string[]) => {

@@ -3,6 +3,8 @@ import { env } from "cloudflare:workers";
 import {
   type ArtifactAgent,
   ASK_ACTIONS,
+  ASK_FOR_MAX,
+  ASK_SUBJECT_MAX,
   AskInputSchema,
   type BusNotice,
   type Comment,
@@ -3795,5 +3797,493 @@ describe("answerDelivery: the decision notice reached the asking agent (#3797)",
       answerDelivery: { state: "delivered", at: "2026-12-04T00:00:00.000Z" },
     });
     if (r.success) expect("answerDelivery" in (r.data as object)).toBe(false);
+  });
+});
+
+describe("delegated asks with for and subject", () => {
+  const real = E;
+  const rows: string[] = [];
+  beforeAll(async () => {
+    E = hubs.env();
+    for (const u of [owner, editor])
+      rows.push(await connectedMachine(E.DB, u.userId));
+  });
+  afterAll(async () => {
+    E = real;
+    for (const id of rows)
+      await real.DB.prepare("delete from bus_machines where id = ?")
+        .bind(id)
+        .run();
+  });
+  const answered = () =>
+    bus.sent.filter((x) => x.notice.kind === "ask_answered");
+
+  it("refuses invalid for keys, missing subject, 11 for agents, and 201-char subject", async () => {
+    const s = await setup();
+    const art = { id: s.id, format: "html", currentVersion: 1 } as never;
+    const postAsk = (askObj: Record<string, unknown>) =>
+      addThread(
+        E,
+        art,
+        agentOf(owner, "Claude", "ns-owner"),
+        view(owner),
+        {
+          anchor: NOTE,
+          body: "Check?",
+          ask: {
+            question: "Proceed?",
+            options: OPTS,
+            to: [{ key: owner.userId }],
+            ...askObj,
+          } as never,
+        },
+        { moderator: true },
+      );
+
+    // Schema bounds: missing subject with for, whitespace-only subject, 11 agents, 201 chars.
+    await expect(postAsk({ for: [{ key: s.claude }] })).rejects.toMatchObject({
+      code: "bad_request",
+    });
+    await expect(
+      postAsk({ for: [{ key: s.claude }], subject: "   " }),
+    ).rejects.toMatchObject({ code: "bad_request" });
+    await expect(
+      postAsk({
+        for: Array.from({ length: ASK_FOR_MAX + 1 }, (_, i) => ({
+          key: `agent:${String(i).padStart(32, "0")}`,
+        })),
+        subject: "Change #1117",
+      }),
+    ).rejects.toMatchObject({ code: "bad_request" });
+    await expect(
+      postAsk({
+        for: [{ key: s.claude }],
+        subject: "x".repeat(ASK_SUBJECT_MAX + 1),
+      }),
+    ).rejects.toMatchObject({ code: "bad_request" });
+
+    // Ownership / roster refusals: unknown key, user id, another member's agent, bus role key.
+    hubs.set({
+      owner: editor.userId,
+      identityId: "id-ns-editor-EditorOnlyBot",
+      namespace: "ns-editor",
+      name: "EditorOnlyBot",
+    });
+    await follow(
+      E,
+      editor.userId,
+      { namespace: "ns-editor", name: "EditorOnlyBot" },
+      s.id,
+    );
+    const roster = (await (
+      await api(app, R.artifactAgents(s.id), owner.cookie)
+    ).json()) as ArtifactAgent[];
+    const editorOnlyKey = roster.find(
+      (a) => a.owner !== null && a.name.startsWith("EditorOnlyBot"),
+    )?.key;
+    expect(editorOnlyKey).toBeDefined();
+
+    await expect(
+      postAsk({
+        for: [{ key: `agent:${"a".repeat(32)}` }],
+        subject: "Change #1117",
+      }),
+    ).rejects.toMatchObject({ code: "bad_request" });
+    await expect(
+      postAsk({ for: [{ key: owner.userId }], subject: "Change #1117" }),
+    ).rejects.toMatchObject({ code: "bad_request" });
+    await expect(
+      postAsk({ for: [{ key: editorOnlyKey }], subject: "Change #1117" }),
+    ).rejects.toMatchObject({ code: "bad_request" });
+    await expect(
+      postAsk({
+        for: [{ key: `role:${"1".repeat(16)}:${"b".repeat(32)}` }],
+        subject: "Change #1117",
+      }),
+    ).rejects.toMatchObject({ code: "bad_request" });
+  });
+
+  it("action ask with for takes only the asker's own user's typed pick and refuses anyone else", async () => {
+    const s = await setup();
+    hubs.set({
+      owner: owner.userId,
+      identityId: "id-ns-owner-Actor",
+      namespace: "ns-owner",
+      name: "Actor",
+    });
+    await follow(
+      E,
+      owner.userId,
+      { namespace: "ns-owner", name: "Actor" },
+      s.id,
+    );
+    const list = (await (
+      await api(app, R.artifactAgents(s.id), owner.cookie)
+    ).json()) as ArtifactAgent[];
+    const actorKey = list.find((a) => a.name === "Actor")?.key as string;
+    expect(actorKey).toBeDefined();
+
+    const art = { id: s.id, format: "html", currentVersion: 1 } as never;
+    const actionOpts = [
+      { id: "merge", label: "Merge", action: "merge" as const },
+      { id: "hold", label: "Hold" },
+    ];
+    // Addressing someone other than the asker's own user is still refused on an action ask.
+    await expect(
+      addThread(
+        E,
+        art,
+        agentOf(owner, "Claude", "ns-owner"),
+        view(owner),
+        {
+          anchor: NOTE,
+          body: "Merge?",
+          ask: {
+            question: "Merge PR #2?",
+            options: actionOpts,
+            to: [{ key: editor.userId }],
+            for: [{ key: actorKey }],
+            subject: "example/open-artifacts@42f8c7b",
+          },
+        },
+        { moderator: true },
+      ),
+    ).rejects.toMatchObject({ code: "bad_request" });
+
+    // Addressing the asker's own user with `for` succeeds.
+    const t = await addThread(
+      E,
+      art,
+      agentOf(owner, "Claude", "ns-owner"),
+      view(owner),
+      {
+        anchor: NOTE,
+        body: "Merge?",
+        ask: {
+          question: "Merge PR #2?",
+          options: actionOpts,
+          to: [{ key: owner.userId }],
+          for: [{ key: actorKey }],
+          subject: "example/open-artifacts@42f8c7b",
+        },
+      },
+      { moderator: true },
+    );
+    const cid = (t.comments[0] as Comment).id;
+
+    // Picks by anyone else are refused.
+    expect((await answer(s.id, t.id, cid, editor, "merge")).status).toBe(403);
+    expect((await answer(s.id, t.id, cid, viewer, "merge")).status).toBe(403);
+    expect((await answer(s.id, t.id, cid, stranger, "merge")).status).toBe(404);
+
+    // The asker's own user's typed pick decides it.
+    const ok = await answer(s.id, t.id, cid, owner, "merge");
+    expect(ok.status).toBe(200);
+    const actorViewer: CommentViewer = {
+      userId: owner.userId,
+      short: null,
+      agent: {
+        name: "Actor",
+        version: null,
+        identity: {
+          identityId: "id-ns-owner-Actor",
+          namespace: "ns-owner",
+          name: "Actor",
+          kind: "x",
+        },
+      },
+    };
+    const seen = await listComments(
+      E,
+      await viewerProof(E, actorViewer, s.id, "comments.read"),
+      "all",
+      actorViewer,
+    );
+    expect(seen.threads[0]?.comments[0]?.ask?.answer?.yes).toBe(true);
+    expect(seen.threads[0]?.comments[0]?.ask?.subject).toBe(
+      "example/open-artifacts@42f8c7b",
+    );
+  });
+
+  it("delivers the answered notice to the agent named in for (with subject) and to no other agent of the member", async () => {
+    const s = await setup();
+    hubs.set({
+      owner: owner.userId,
+      identityId: "id-ns-owner-ActorB",
+      namespace: "ns-owner",
+      name: "ActorB",
+    });
+    hubs.set({
+      owner: owner.userId,
+      identityId: "id-ns-owner-Bystander",
+      namespace: "ns-owner",
+      name: "Bystander",
+    });
+    await follow(
+      E,
+      owner.userId,
+      { namespace: "ns-owner", name: "ActorB" },
+      s.id,
+    );
+    await follow(
+      E,
+      owner.userId,
+      { namespace: "ns-owner", name: "Bystander" },
+      s.id,
+    );
+    const list = (await (
+      await api(app, R.artifactAgents(s.id), owner.cookie)
+    ).json()) as ArtifactAgent[];
+    const actorBKey = list.find((a) => a.name === "ActorB")?.key as string;
+    expect(actorBKey).toBeDefined();
+
+    const art = { id: s.id, format: "html", currentVersion: 1 } as never;
+    const subject = "Change #1117 rev 3";
+    const t = await addThread(
+      E,
+      art,
+      agentOf(owner, "Claude", "ns-owner"),
+      view(owner),
+      {
+        anchor: NOTE,
+        body: "Approve?",
+        ask: {
+          question: "Ship Change #1117?",
+          options: OPTS,
+          to: [{ key: owner.userId }],
+          for: [{ key: actorBKey }],
+          subject,
+        },
+      },
+      { moderator: true },
+    );
+    const cid = (t.comments[0] as Comment).id;
+    bus.clear();
+
+    const r = await answer(s.id, t.id, cid, owner, "wide");
+    expect(r.status).toBe(200);
+
+    const sent = answered();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.notice.to).toEqual({
+      namespace: "ns-owner",
+      name: "ActorB",
+    });
+    expect(sent[0]?.notice.toIdentity).toBe("id-ns-owner-ActorB");
+    expect(sent[0]?.notice.text).toContain(`Subject: ${subject}`);
+    expect(sent.map((x) => x.notice.to.name)).not.toContain("Claude");
+    expect(sent.map((x) => x.notice.to.name)).not.toContain("Bystander");
+  });
+
+  it("accepts a role key of the asker's own user on the roster, stores the holder's identity, refuses vacant/away/other-member roles, and keeps yes with the first holder after re-pointing", async () => {
+    const s = await setup();
+    const roleId = newId();
+    const vacantRoleId = newId();
+    const awayRoleId = newId();
+    const editorRoleId = newId();
+
+    hubs.set({
+      owner: owner.userId,
+      identityId: "id-ns-owner-RoleHolder1",
+      namespace: "ns-owner",
+      name: "RoleHolder1",
+      role: "Maintainer",
+      roleId,
+    });
+    hubs.set({
+      owner: owner.userId,
+      identityId: "id-ns-owner-RoleHolder2",
+      namespace: "ns-owner",
+      name: "RoleHolder2",
+    });
+    hubs.set({
+      owner: owner.userId,
+      identityId: "id-ns-owner-AwayHolder",
+      namespace: "ns-owner",
+      name: "AwayHolder",
+      state: "away",
+      running: false,
+      role: "AwayRole",
+      roleId: awayRoleId,
+    });
+    hubs.set({
+      owner: editor.userId,
+      identityId: "id-ns-editor-EditorRoleHolder",
+      namespace: "ns-editor",
+      name: "EditorRoleHolder",
+      role: "EditorRole",
+      roleId: editorRoleId,
+    });
+    await follow(
+      E,
+      editor.userId,
+      { namespace: "ns-editor", name: "EditorRoleHolder" },
+      s.id,
+    );
+    hubs.setRole({
+      id: roleId,
+      owner: owner.userId,
+      namespace: "ns-owner",
+      name: "Maintainer",
+      agentId: "id-ns-owner-RoleHolder1",
+    });
+    hubs.setRole({
+      id: vacantRoleId,
+      owner: owner.userId,
+      namespace: "ns-owner",
+      name: "VacantRole",
+      agentId: null,
+    });
+    hubs.setRole({
+      id: awayRoleId,
+      owner: owner.userId,
+      namespace: "ns-owner",
+      name: "AwayRole",
+      agentId: "id-ns-owner-AwayHolder",
+    });
+
+    const roster = (await (
+      await api(app, R.artifactAgents(s.id), owner.cookie)
+    ).json()) as ArtifactAgent[];
+    const maintainerKey = roster.find((a) => a.name === "Maintainer")?.key;
+    const vacantKey = roster.find((a) => a.name === "VacantRole")?.key;
+    const awayKey = roster.find((a) => a.name === "AwayRole")?.key;
+    const editorRoleKey = roster.find(
+      (a) => a.owner !== null && a.name.startsWith("EditorRole"),
+    )?.key;
+    expect(maintainerKey).toMatch(/^role:/);
+    expect(vacantKey).toMatch(/^role:/);
+    expect(awayKey).toMatch(/^role:/);
+    expect(editorRoleKey).toMatch(/^role:/);
+
+    const art = { id: s.id, format: "html", currentVersion: 1 } as never;
+    const subject = "example/open-artifacts@cc4897cd";
+    const postWithFor = (key: string) =>
+      addThread(
+        E,
+        art,
+        agentOf(owner, "Claude", "ns-owner"),
+        view(owner),
+        {
+          anchor: NOTE,
+          body: "Approve?",
+          ask: {
+            question: "Close #1117 Applied?",
+            options: OPTS,
+            to: [{ key: owner.userId }],
+            for: [{ key }],
+            subject,
+          },
+        },
+        { moderator: true },
+      );
+
+    // Vacant role, away/non-running role holder, and another member's role are all refused.
+    await expect(postWithFor(vacantKey as string)).rejects.toMatchObject({
+      code: "bad_request",
+    });
+    await expect(postWithFor(awayKey as string)).rejects.toMatchObject({
+      code: "bad_request",
+    });
+    await expect(postWithFor(editorRoleKey as string)).rejects.toMatchObject({
+      code: "bad_request",
+    });
+
+    // Held role of the asker's own user is accepted and stores the holder's identity.
+    const t = await postWithFor(maintainerKey as string);
+    const cid = (t.comments[0] as Comment).id;
+
+    const storedForJson = await runInDurableObject(
+      runtimeStub(E, s.id) as unknown as DurableObjectStub<ArtifactRuntime>,
+      (_i, state) =>
+        state.storage.sql
+          .exec<{ for_agents: string | null }>(
+            "select for_agents from comment_asks where comment_id = ?",
+            cid,
+          )
+          .one().for_agents,
+    );
+    expect(storedForJson).toBeTruthy();
+    const storedFor = JSON.parse(storedForJson as string) as Array<{
+      kind: string;
+      key: string;
+      name: string;
+      owner: string;
+      namespace: string;
+      identity?: { identityId: string; kind: string };
+    }>;
+    expect(storedFor).toHaveLength(1);
+    expect(storedFor[0]).toMatchObject({
+      kind: "agent",
+      name: "RoleHolder1",
+      owner: owner.userId,
+      namespace: "ns-owner",
+      identity: { identityId: "id-ns-owner-RoleHolder1", kind: "x" },
+    });
+    expect(storedFor[0]?.key).toMatch(/^agent:/);
+
+    // Re-point the role from RoleHolder1 to RoleHolder2 before the answer is picked.
+    hubs.set({
+      owner: owner.userId,
+      identityId: "id-ns-owner-RoleHolder1",
+      namespace: "ns-owner",
+      name: "RoleHolder1",
+    });
+    hubs.set({
+      owner: owner.userId,
+      identityId: "id-ns-owner-RoleHolder2",
+      namespace: "ns-owner",
+      name: "RoleHolder2",
+      role: "Maintainer",
+      roleId,
+    });
+    hubs.setRole({
+      id: roleId,
+      owner: owner.userId,
+      namespace: "ns-owner",
+      name: "Maintainer",
+      agentId: "id-ns-owner-RoleHolder2",
+    });
+
+    bus.clear();
+    expect((await answer(s.id, t.id, cid, owner, "wide")).status).toBe(200);
+
+    const yesFor = async (name: string, identityId: string) => {
+      const v: CommentViewer = {
+        userId: owner.userId,
+        short: null,
+        agent: {
+          name,
+          version: null,
+          identity: {
+            identityId,
+            namespace: "ns-owner",
+            name,
+            kind: "x",
+          },
+        },
+      };
+      const l = await listComments(
+        E,
+        await viewerProof(E, v, s.id, "comments.read"),
+        "all",
+        v,
+      );
+      return l.threads
+        .find((x) => x.id === t.id)
+        ?.comments.find((c) => c.id === cid)?.ask?.answer?.yes;
+    };
+
+    expect(await yesFor("RoleHolder1", "id-ns-owner-RoleHolder1")).toBe(true);
+    expect(await yesFor("RoleHolder2", "id-ns-owner-RoleHolder2")).toBe(false);
+    expect(await yesFor("Claude", "id-ns-owner-Claude")).toBe(false);
+
+    const sent = answered();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.notice.toIdentity).toBe("id-ns-owner-RoleHolder1");
+    expect(sent[0]?.notice.to).toEqual({
+      namespace: "ns-owner",
+      name: "RoleHolder1",
+    });
   });
 });

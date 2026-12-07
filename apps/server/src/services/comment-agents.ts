@@ -48,6 +48,8 @@ export type RosterAgent = ArtifactAgent & {
   /** The member whose agent it is. */
   userId: string;
   address: BusAddress;
+  /** for a role entry whose holder is running, the holder agent's bus address. */
+  holderAddress?: BusAddress;
   /** #2238: the verified identity the address was resolved to; a notice then goes only to it. */
   identityId?: string;
   /** #3132: when the subject began (a thread reply: when the agent joined), BusNotice.originAt. */
@@ -109,6 +111,9 @@ async function rosterEntry(
     owner,
     userId,
     address: role ? { namespace: address.namespace, name: role.name } : address,
+    ...(role && a?.running
+      ? { holderAddress: { namespace: a.namespace, name: a.name } }
+      : {}),
   };
 }
 
@@ -292,6 +297,14 @@ export async function viewerAgents(
             ...sessionOf(holder, true),
             ...(holder.privateSessionName ? {} : { session: holder.name }),
             vacant: false,
+            ...(!role.vacant && holder.running
+              ? {
+                  holderAddress: {
+                    namespace: holder.namespace,
+                    name: holder.name,
+                  },
+                }
+              : {}),
           }
         : isVacant
           ? { ...UNKNOWN, state: "away" as const, vacant: true }
@@ -536,12 +549,18 @@ export function commentNoticeText(
   typedText?: string,
   workChoice = false,
   pictureSummary?: string,
+  /** exact target approved by a delegated ask (`ask.subject`). */
+  subject?: string,
 ): string {
   const both =
     ids?.threadId && ids.commentId && isId(ids.threadId) && isId(ids.commentId);
   const idLine = both
     ? [`Thread ${ids.threadId}, comment ${ids.commentId}.`]
     : [];
+  const subjectLine =
+    kind === "answered" && subject !== undefined
+      ? [`Subject: ${subject.replace(/[\r\n]+/g, " ")}`]
+      : [];
   const hasTypedWords =
     fromYourUser && kind !== "answered" && typedText !== undefined;
   const typed = hasTypedWords
@@ -567,6 +586,7 @@ export function commentNoticeText(
     } (version ${version}).`,
     url,
     ...idLine,
+    ...subjectLine,
     ...(pictureSummary ? [pictureSummary] : []),
     ...typed,
     ...readLine,
@@ -701,8 +721,8 @@ export async function notifyAskPick(
   threadId: string,
   commentId: string,
   askerId: string,
-  /** The asking agent's bus address; null sends nothing (#2224). */
-  asker: AskerAddress | null,
+  /** The asking agent's bus address, or the verified `for` agents' bus addresses; null/empty sends nothing (#2224). */
+  asker: AskerAddress | AskerAddress[] | null,
   /** The answer was picked in the web app by `askerId` themselves (#1797). */
   fromYourUser = false,
   /** Time the send may take; tests shrink it. */
@@ -714,6 +734,8 @@ export async function notifyAskPick(
   outcome: "answered" | "signed_off" | "weighed_in" = "answered",
   /** #3797: when the decision was made (the answer's `at`). With it, a decision notice is recorded and its delivery read back on the ask. */
   decidedAt?: string,
+  /** exact target approved by a delegated ask (`ask.subject`). */
+  subject?: string,
 ): Promise<void> {
   const targets = await askerAgents(env, artifactId, askerId, asker);
   if (targets.length === 0) return;
@@ -770,6 +792,7 @@ export async function notifyAskPick(
           undefined,
           workChoice,
           pictureSummary,
+          subject,
         ) +
         (outcome === "signed_off"
           ? " Everyone is Ready. This sign-off records readiness only."
@@ -916,10 +939,11 @@ export async function askerAgents(
   env: Env,
   artifactId: string,
   askerId: string,
-  /** The asking agent's own bus address, or null: a person's ask, or an agent with no bus address (#2224). */
-  address: AskerAddress | null,
+  /** The asking agent's bus address (or verified `for` agents' addresses), or null: a person's ask, or an agent with no bus address (#2224). */
+  address: AskerAddress | AskerAddress[] | null,
 ): Promise<AskerAddress[]> {
-  if (!address) return [];
+  const list = Array.isArray(address) ? address : address ? [address] : [];
+  if (list.length === 0) return [];
   const user = await getUser(env, askerId);
   if (!user || !(await accessLevel(env, callerOf(user), artifactId))) {
     await stmt(env.DB, DROP_MEMBER_FOLLOWS).bind(askerId, artifactId).run();
@@ -931,5 +955,5 @@ export async function askerAgents(
     return [];
   }
   if (!canConnect(user)) return [];
-  return [address];
+  return list;
 }
