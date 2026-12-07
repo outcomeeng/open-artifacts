@@ -875,6 +875,16 @@ describe("DocEditor", () => {
   });
 
   it("Enter and Down in the title move to the body", async () => {
+    // Tiptap focuses in a requestAnimationFrame: put frames on the test clock.
+    vi.useFakeTimers({
+      toFake: [
+        "setTimeout",
+        "clearTimeout",
+        "Date",
+        "requestAnimationFrame",
+        "cancelAnimationFrame",
+      ],
+    });
     const p = fakeProviders();
     render(<DocEditor {...base} canEdit makeProvider={p.make} />);
     // The room says hello (edit) on open: only then is it editable.
