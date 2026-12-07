@@ -219,6 +219,27 @@ describe("--ci", () => {
     expect(w.creates).toEqual([]);
   });
 
+  it("--revoke-ci-tokens revokes with only --name, --account-id and --owner-email, reading no Worker", async () => {
+    const w = world({
+      seed: {
+        users: [{ id: "u1", email: "owner@example.com", role: "owner" }],
+        tokens: [
+          { id: "a", user_id: "u1", label: "setup-ci", token_hash: "a" },
+        ],
+      },
+    });
+    const argv = [
+      ...["--ci", "--revoke-ci-tokens", "--name", "open-artifacts"],
+      ...["--account-id", "acct", "--owner-email", "owner@example.com"],
+    ];
+    expect(await run(argv, w.deps, ROOT)).toBe(0);
+    expect(line(w, "revoke-ci-tokens")).toMatchObject({
+      status: "ok",
+      data: { revoked: 1 },
+    });
+    expect(w.db.tokens.filter((x) => !x.revoked_at)).toEqual([]);
+  });
+
   it("--revoke-ci-tokens needs --ci and reports failure non-zero", async () => {
     const w = world();
     const no = HOSTS.filter((a) => a !== "--ci");
