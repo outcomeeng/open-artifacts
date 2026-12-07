@@ -20,6 +20,7 @@ import {
   mcpUnauthorized,
   refuseReadOnlyMcpCall,
 } from "./mcp/server.js";
+import { DO_COPY_PATH } from "./runtime/do-copy.js";
 import { type AgentAttr, lateVersion } from "./services/agent-usage.js";
 import { busOn, hubNoticeDelivery, reportLink } from "./services/bus.js";
 import { installDelivery } from "./services/bus-delivery.js";
@@ -186,13 +187,22 @@ export default {
 } satisfies ExportedHandler<Env>;
 
 // The deploy probe (or the first app request) observes a release even if every daemon is offline.
+// #1244: a do-copy request observes none, so this Worker writes nothing of its own into the
+// release-lag hub while a copy imports into that hub and checks it; the first other request does.
 const observedBindings = new WeakSet<NonNullable<Env["BUS_HUB"]>>();
-function observeRunningRelease(env: Env, ctx: ExecutionContext) {
+export function observeRunningRelease(
+  env: Parameters<typeof busOn>[0],
+  ctx: Pick<ExecutionContext, "waitUntil">,
+  pathname: string,
+  running: string = VERSION,
+  previous: string | null = PREVIOUS_RELEASE,
+): void {
   const ns = env.BUS_HUB;
   if (
     !ns ||
-    !PREVIOUS_RELEASE ||
-    !releaseOf(VERSION) ||
+    pathname === DO_COPY_PATH ||
+    !previous ||
+    !releaseOf(running) ||
     !busOn(env) ||
     observedBindings.has(ns)
   )
@@ -201,7 +211,7 @@ function observeRunningRelease(env: Env, ctx: ExecutionContext) {
   ctx.waitUntil(
     ns
       .get(ns.idFromName(RELEASE_LAG_HUB))
-      .observeRelease(VERSION, PREVIOUS_RELEASE)
+      .observeRelease(running, previous)
       .catch((error) => {
         observedBindings.delete(ns);
         throw error;
@@ -225,7 +235,7 @@ async function serve(
   // auth, OAuth, the route policy or D1. Plain body, no other headers.
   if (isForeignHost(env, url.hostname))
     return new Response("Not found", { status: 404 });
-  observeRunningRelease(env, ctx);
+  observeRunningRelease(env, ctx, url.pathname);
   const pat =
     url.pathname === MCP_PATH
       ? PAT_BEARER.exec(req.headers.get("authorization") ?? "")

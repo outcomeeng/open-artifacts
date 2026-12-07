@@ -1276,6 +1276,34 @@ describe("POST /__oa/oauth-store/copy: no caller's credential opens it", () => {
   });
 });
 
+describe("POST /__oa/do-copy: no caller's credential opens it", () => {
+  it("every caller's cookie and token: 404", async () => {
+    const on = { ...E, DO_COPY_KEY: "k".repeat(32) };
+    const got: Record<string, number> = {};
+    for (const who of CALLERS) {
+      const { cookie, token } = w.creds[who];
+      for (const [how, h] of [
+        ["cookie", cookie ? { cookie } : {}],
+        ["cookie+header", cookie ? { cookie, "x-oa-request": "1" } : {}],
+        ["token", token ? { authorization: `Bearer ${token}` } : {}],
+      ] as const) {
+        const r = await fetchAndWait(
+          worker as never,
+          new Request(`${BASE}/__oa/do-copy`, {
+            method: "POST",
+            headers: { ...h, "content-type": "application/json" },
+            body: "{}",
+          }),
+          on,
+        );
+        await r.body?.cancel();
+        if (r.status !== 404) got[`${who} ${how}`] = r.status;
+      }
+    }
+    expect(got).toEqual({});
+  });
+});
+
 /**
  * Last: the instance-wide writes (the directory connection), each allowed
  * caller for real, serially, consent seeded per probe: sync (202), confirm

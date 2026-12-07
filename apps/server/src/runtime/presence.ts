@@ -8,11 +8,26 @@ import {
   closeUserBus,
 } from "../services/bus.js";
 import {
+  closeAllWebSockets,
+  type DoExportOptions,
+  type DoExportResult,
+  type DoImportCheck,
+  type DoImportOp,
+  exportStoragePage,
+  importStorageOp,
+} from "./do-snapshot.js";
+import {
   DRAIN_RETRY_MS,
   drainRevokeOutbox,
   PENDING_MAX_AGE_MS,
   REVOKE_DRAINER,
 } from "./revoke-outbox.js";
+import {
+  carriedValues,
+  type RecipientKey,
+  type SealedSecrets,
+  sealSecrets,
+} from "./secret-carry.js";
 
 /** A socket lives at most this long (the ArtifactRuntime TTL, 4408 after it). */
 const SOCKET_TTL_MS = LIMITS.signedUrlTtlSec * 1000;
@@ -645,6 +660,34 @@ export class UserPresence extends DurableObject<Env> {
       });
     }
     await this.arm();
+  }
+
+  /** #1244: closes every WebSocket this object holds, before its export at the cut. */
+  closeSocketsForCopy(): Promise<number> {
+    return Promise.resolve(closeAllWebSockets(this.ctx));
+  }
+
+  /** #1244: this object keeps no hold at the cut. */
+  resumeAfterCopy(): Promise<boolean> {
+    return Promise.resolve(false);
+  }
+
+  /**
+   * #1244 resolved issue 8: seals the carried secrets of this Worker's own env
+   * to `recipient`, the copy runner's one-run key. Reads and writes no storage.
+   */
+  sealSecretsForCopy(recipient: RecipientKey): Promise<SealedSecrets> {
+    return sealSecrets(carriedValues(this.env), recipient);
+  }
+
+  exportStorage(opts?: DoExportOptions): Promise<DoExportResult> {
+    return exportStoragePage(this.ctx.storage, opts);
+  }
+
+  importStorage(op: DoImportOp): Promise<DoImportCheck | undefined> {
+    return importStorageOp(this.ctx.storage, op, () => {
+      this.ready = false;
+    });
   }
 }
 

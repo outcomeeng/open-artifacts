@@ -42,6 +42,15 @@ import {
   SOCKET_TTL_SLACK_MS,
 } from "../runtime/do.js";
 import {
+  closeAllWebSockets,
+  type DoExportOptions,
+  type DoExportResult,
+  type DoImportCheck,
+  type DoImportOp,
+  exportStoragePage,
+  importStorageOp,
+} from "../runtime/do-snapshot.js";
+import {
   DOC_PRESENCE_PREFIX,
   presenceStub,
   SKEW_MS,
@@ -279,6 +288,10 @@ export class DocRoom extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
+    this.loadFromStorage();
+  }
+
+  private loadFromStorage(): void {
     this.sql.exec(
       `CREATE TABLE IF NOT EXISTS snapshot (
          id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -297,6 +310,7 @@ export class DocRoom extends DurableObject<Env> {
     this.sql.exec(
       "CREATE TABLE IF NOT EXISTS clients (client INTEGER PRIMARY KEY, actor TEXT NOT NULL)",
     );
+    this.sv = new Map();
     const sv = this.sql
       .exec<{ v: ArrayBuffer }>("SELECT v FROM meta WHERE k = 'sv'")
       .toArray()[0];
@@ -312,6 +326,7 @@ export class DocRoom extends DurableObject<Env> {
       .one();
     this.rowCount = rows.n;
     this.rowBytes = rows.b;
+    this.vs = freshVs();
     const vs = this.sql
       .exec<{ v: string }>("SELECT v FROM meta WHERE k = 'vs'")
       .toArray()[0];
@@ -1802,5 +1817,32 @@ export class DocRoom extends DurableObject<Env> {
   /** Stored size in bytes: snapshot + rows + buffer (tests, route reads). */
   size(): number {
     return this.storedBytes();
+  }
+
+  /** #1244: closes every WebSocket this object holds, before its export at the cut. */
+  closeSocketsForCopy(): Promise<number> {
+    return Promise.resolve(closeAllWebSockets(this.ctx));
+  }
+
+  /** #1244: this object keeps no hold at the cut. */
+  resumeAfterCopy(): Promise<boolean> {
+    return Promise.resolve(false);
+  }
+
+  exportStorage(opts?: DoExportOptions): Promise<DoExportResult> {
+    if (!opts?.cursor && !opts?.metaOnly) this.writeBuffer();
+    return exportStoragePage(this.ctx.storage, opts);
+  }
+
+  importStorage(op: DoImportOp): Promise<DoImportCheck | undefined> {
+    return importStorageOp(this.ctx.storage, op, () => {
+      this.buffer = [];
+      this.bufferBytes = 0;
+      this.squeeze = false;
+      this.compactPending = false;
+      this.synced = new WeakSet();
+      this.clientOwners = null;
+      this.loadFromStorage();
+    });
   }
 }

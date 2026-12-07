@@ -3,6 +3,15 @@ import type { DirectoryMode, SyncStatus } from "@oa/shared";
 import { withoutCred } from "../auth/cred.js";
 import { withRetries } from "../db/retry.js";
 import type { Env } from "../env.js";
+import {
+  closeAllWebSockets,
+  type DoExportOptions,
+  type DoExportResult,
+  type DoImportCheck,
+  type DoImportOp,
+  exportStoragePage,
+  importStorageOp,
+} from "../runtime/do-snapshot.js";
 import type { AuditActor } from "../services/audit.js";
 import * as otpWaitImpl from "../test-hooks/otp-wait.js";
 import {
@@ -136,5 +145,32 @@ export class DirectorySync extends DurableObject<Env> {
 
   async alarm(): Promise<void> {
     await withoutCred(() => this.engine.alarm());
+  }
+
+  /** #1244: closes every WebSocket this object holds, before its export at the cut. */
+  closeSocketsForCopy(): Promise<number> {
+    return Promise.resolve(closeAllWebSockets(this.ctx));
+  }
+
+  /** #1244: this object keeps no hold at the cut. */
+  resumeAfterCopy(): Promise<boolean> {
+    return Promise.resolve(false);
+  }
+
+  exportStorage(opts?: DoExportOptions): Promise<DoExportResult> {
+    return withoutCred(() => exportStoragePage(this.ctx.storage, opts));
+  }
+
+  importStorage(op: DoImportOp): Promise<DoImportCheck | undefined> {
+    return withoutCred(() =>
+      importStorageOp(this.ctx.storage, op, () => {
+        this.engine = new SyncEngine(
+          this.env,
+          this.ctx.storage,
+          this.ctx,
+          this.box,
+        );
+      }),
+    );
   }
 }

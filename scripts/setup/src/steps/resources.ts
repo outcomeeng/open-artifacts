@@ -168,11 +168,65 @@ function sync(state: State, ctx: Ctx, found: Awaited<ReturnType<typeof find>>) {
   writeConfig(state, ctx);
 }
 
+/**
+ * Adds cross-Worker script_name Durable Object bindings when OA_DO_COPY_SOURCE_SCRIPT
+ * is set, so POST /__oa/do-copy can read another Worker's objects. Untouched when empty.
+ */
+export function applyDoCopySource(text: string, sourceScript: string): string {
+  const src = sourceScript.trim();
+  if (!src) return text;
+  if (!/^[a-z0-9-]+$/.test(src))
+    throw new Error(
+      `invalid OA_DO_COPY_SOURCE_SCRIPT: ${JSON.stringify(sourceScript)}`,
+    );
+  const cfg = JSON.parse(stripComments(text));
+  if (cfg.name === src)
+    throw new Error(
+      `OA_DO_COPY_SOURCE_SCRIPT must differ from WORKER_NAME (${src})`,
+    );
+  cfg.durable_objects ??= {};
+  cfg.durable_objects.bindings ??= [];
+  const extras = [
+    {
+      name: "DO_COPY_SOURCE_ARTIFACT_RUNTIME",
+      class_name: "ArtifactRuntime",
+      script_name: src,
+    },
+    {
+      name: "DO_COPY_SOURCE_USER_PRESENCE",
+      class_name: "UserPresence",
+      script_name: src,
+    },
+    {
+      name: "DO_COPY_SOURCE_DIRECTORY_SYNC",
+      class_name: "DirectorySync",
+      script_name: src,
+    },
+    {
+      name: "DO_COPY_SOURCE_BUS_HUB",
+      class_name: "BusHub",
+      script_name: src,
+    },
+    {
+      name: "DO_COPY_SOURCE_DOC_ROOM",
+      class_name: "DocRoom",
+      script_name: src,
+    },
+  ];
+  const existing = new Set(
+    (cfg.durable_objects.bindings as { name?: string }[]).map((b) => b.name),
+  );
+  for (const b of extras) {
+    if (!existing.has(b.name)) cfg.durable_objects.bindings.push(b);
+  }
+  return `${JSON.stringify(cfg, null, 2)}\n`;
+}
+
 /** The config text the template and current state render to (nothing written). */
 export function renderedConfig(state: State, ctx: Ctx): string {
   const template = ctx.fs.read(join(ctx.root, TEMPLATE));
   if (template === null) throw new Error(`missing ${TEMPLATE}`);
-  return renderConfig(
+  const base = renderConfig(
     template,
     configVars(state, ctx),
     ctx.opts.browser,
@@ -190,6 +244,7 @@ export function renderedConfig(state: State, ctx: Ctx): string {
     },
     ctx.opts.recall,
   );
+  return applyDoCopySource(base, ctx.deps.env.OA_DO_COPY_SOURCE_SCRIPT ?? "");
 }
 
 /** Renders `apps/server/wrangler.jsonc` from the template and current state. */

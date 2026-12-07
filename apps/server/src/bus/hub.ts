@@ -74,6 +74,15 @@ import type { Env } from "../env.js";
 import { ApiError } from "../http/errors.js";
 import { logError, logInfo, logWarn } from "../log.js";
 import { runtimeStub } from "../runtime/do.js";
+import {
+  closeAllWebSockets,
+  type DoExportOptions,
+  type DoExportResult,
+  type DoImportCheck,
+  type DoImportOp,
+  exportStoragePage,
+  importStorageOp,
+} from "../runtime/do-snapshot.js";
 import { INDEX_REPORT_MS, socketIndexStub } from "../runtime/presence.js";
 import { type AgentIdentity, NAMES_OF_MAX } from "../services/agent-usage.js";
 import { noteMemberFirst } from "../services/analytics.js";
@@ -306,6 +315,25 @@ const UPDATE_DUE_KEY = "update_due";
  * later deadline is clamped here (and re-checked when this alarm fires).
  */
 const ALARM_MAX_MS = Date.UTC(2100, 0, 1);
+
+/**
+ * #1244: the storage key of the cut's hold. closeSocketsForCopy writes it with
+ * the alarm it replaces and a deadline, which stands as the hub's alarm; while
+ * the hold stands, the hub arms no other alarm and writes nothing on wake or
+ * alarm, so its state reads the same from its export to its check. The import
+ * carries the hold and its alarm to the target. resumeAfterCopy ends it on
+ * either side, and the alarm at its deadline ends it when no cut does.
+ */
+export const COPY_HOLD_KEY = "copyHold";
+/** How long a hold stands at most: past the 60-minute limit of the job that runs the cut. */
+export const COPY_HOLD_MS = 2 * 60 * 60 * 1000;
+
+interface CopyHold {
+  /** The alarm the hold replaced, which resuming arms again. */
+  alarm: number | null;
+  /** When the hold ends on its own. */
+  until: number;
+}
 
 /**
  * A deadline workerd's setAlarm accepts: clamped to ALARM_MAX_MS; null (and
@@ -4620,7 +4648,9 @@ export class BusHub extends DurableObject<Env> {
     void ctx.blockConcurrencyWhile(async () => {
       ctx.storage.sql.exec(HUB_SCHEMA);
       migrateHub(ctx.storage.sql);
-      await this.#armOnWake();
+      this.#copyHold =
+        (await ctx.storage.get<CopyHold>(COPY_HOLD_KEY)) !== undefined;
+      if (!this.#copyHold) await this.#armOnWake();
     });
   }
 
@@ -4683,6 +4713,8 @@ export class BusHub extends DurableObject<Env> {
   #heldBytes = 0;
   /** The earliest alarm time asked for while handling one event; committed after it. */
   #armWant: number | null = null;
+  /** #1244: true while the cut's hold (COPY_HOLD_KEY) stands. */
+  #copyHold = false;
   /**
    * Senders whose missed receipt_updates did not fit one replay batch; the
    * alarm sends the rest. Lost on eviction: the next agent_up replays again.
@@ -12111,6 +12143,7 @@ export class BusHub extends DurableObject<Env> {
     const want = this.#armWant;
     if (want === null) return;
     this.#armWant = null;
+    if (this.#copyHold) return;
     const t = alarmTime(want);
     if (t === null) return;
     const cur = await this.ctx.storage.getAlarm();
@@ -12125,6 +12158,16 @@ export class BusHub extends DurableObject<Env> {
    * the earliest remaining deadline, or now + 1 if any batch was full.
    */
   override async alarm(): Promise<void> {
+    if (this.#copyHold) {
+      const hold = await this.ctx.storage.get<CopyHold>(COPY_HOLD_KEY);
+      if (hold && this.#now() >= hold.until) {
+        await this.resumeAfterCopy();
+        return;
+      }
+      // Early or replayed: the deadline stays the alarm, as the snapshot holds it.
+      if (hold) await this.ctx.storage.setAlarm(hold.until);
+      return;
+    }
     if (this.ctx.id.name === RELEASE_LAG_HUB)
       return this.ctx.blockConcurrencyWhile(() => this.#releaseLagAlarm());
     const sql = this.ctx.storage.sql;
@@ -12388,5 +12431,74 @@ export class BusHub extends DurableObject<Env> {
       this.#offlineReapDeadline(),
     ].filter((t): t is number => t !== null);
     return ts.length === 0 ? null : Math.min(...ts);
+  }
+
+  #flushHeldForExport(): void {
+    if (this.#held.size === 0) return;
+    const sql = this.ctx.storage.sql;
+    this.ctx.storage.transactionSync(() => {
+      for (const [id, h] of [...this.#held]) {
+        storeBody(sql, id, h.toAgent, h.body, h.createdAt, h.expiresAt);
+        sql.exec("update receipts set held_at = null where id = ?", id);
+        this.#release(id);
+      }
+    });
+    this.#hubBytes = null;
+  }
+
+  /**
+   * #1244: closes every WebSocket this object holds, before its export at the
+   * cut, and starts the hold (COPY_HOLD_KEY): the alarm it replaces is kept in
+   * the hold for resumeAfterCopy, and the hold's deadline becomes the alarm.
+   */
+  async closeSocketsForCopy(): Promise<number> {
+    const closed = closeAllWebSockets(this.ctx);
+    if (!this.#copyHold) {
+      const hold: CopyHold = {
+        alarm: await this.ctx.storage.getAlarm(),
+        until: this.#now() + COPY_HOLD_MS,
+      };
+      await this.ctx.storage.put(COPY_HOLD_KEY, hold);
+      await this.ctx.storage.setAlarm(hold.until);
+      this.#copyHold = true;
+    }
+    return closed;
+  }
+
+  /**
+   * #1244: ends the cut's hold, then does what a wake does and arms the alarm
+   * the hold kept, at the latest now. Resolves to false when no hold stood.
+   */
+  async resumeAfterCopy(): Promise<boolean> {
+    const hold = await this.ctx.storage.get<CopyHold>(COPY_HOLD_KEY);
+    if (hold === undefined) return false;
+    await this.ctx.storage.delete(COPY_HOLD_KEY);
+    this.#copyHold = false;
+    // The hold's deadline goes with it; the kept alarm, and what a wake arms, take its place.
+    await this.ctx.storage.deleteAlarm();
+    await this.#armOnWake();
+    if (hold.alarm !== null) this.#arm(Math.max(hold.alarm, this.#now()));
+    await this.#commitArm();
+    return true;
+  }
+
+  exportStorage(opts?: DoExportOptions): Promise<DoExportResult> {
+    if (!opts?.cursor && !opts?.metaOnly) this.#flushHeldForExport();
+    return exportStoragePage(this.ctx.storage, opts);
+  }
+
+  async importStorage(op: DoImportOp): Promise<DoImportCheck | undefined> {
+    const check = await importStorageOp(this.ctx.storage, op, () => {
+      this.#held.clear();
+      this.#heldBytes = 0;
+      this.#sendKeys = null;
+      this.#hubBytes = null;
+      this.#armWant = null;
+      this.ctx.storage.sql.exec(HUB_SCHEMA);
+      migrateHub(this.ctx.storage.sql);
+    });
+    this.#copyHold =
+      (await this.ctx.storage.get<CopyHold>(COPY_HOLD_KEY)) !== undefined;
+    return check;
   }
 }

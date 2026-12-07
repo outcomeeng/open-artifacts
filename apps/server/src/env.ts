@@ -355,6 +355,17 @@ export interface Env {
    * mcp/oauth-copy.ts); 32+ chars. Unset: no route.
    */
   OAUTH_COPY_KEY?: string;
+  /**
+   * Bearer key for POST /__oa/do-copy (cross-Worker Durable Object copy,
+   * runtime/do-copy.ts); 32+ chars. Unset: no route.
+   */
+  DO_COPY_KEY?: string;
+  /** Cross-Worker script_name bindings used only by POST /__oa/do-copy. */
+  DO_COPY_SOURCE_ARTIFACT_RUNTIME?: DurableObjectNamespace<ArtifactRuntime>;
+  DO_COPY_SOURCE_USER_PRESENCE?: DurableObjectNamespace<UserPresence>;
+  DO_COPY_SOURCE_DIRECTORY_SYNC?: DurableObjectNamespace<DirectorySync>;
+  DO_COPY_SOURCE_BUS_HUB?: DurableObjectNamespace<BusHub>;
+  DO_COPY_SOURCE_DOC_ROOM?: DurableObjectNamespace<DocRoom>;
   SESSION_SECRET: string;
   CONTENT_SIGNING_KEY: string;
   ANALYTICS_TOKEN?: string;

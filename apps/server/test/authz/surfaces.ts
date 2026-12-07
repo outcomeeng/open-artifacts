@@ -3432,6 +3432,7 @@ export const PUBLIC_ROUTES: readonly string[] = [
   "GET /auth/dev-login",
   "ALL /__test/*",
   "POST /__oa/oauth-store/copy",
+  "POST /__oa/do-copy",
   "PUT /api/v1/uploads/:uploadId",
   "PUT /api/v1/artifacts/:id/pictures/:pictureId",
   "PUT /api/v1/artifacts/:id/chat/pictures/:pictureId",

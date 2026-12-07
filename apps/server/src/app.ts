@@ -37,6 +37,7 @@ import {
 import { serveUpgrade, UPGRADE_PATH } from "./mcp/upgrade.js";
 import { type AppType, mountRoutes } from "./routes/index.js";
 import { publicHome, withInstanceMeta } from "./routes/shell.js";
+import { mountDoCopy } from "./runtime/do-copy.js";
 import { recallMode } from "./services/user-word-recall.js";
 import { mountTestHooks, testHooksOn } from "./test-hooks/index.js";
 import { VERSION } from "./version.gen.js";
@@ -220,6 +221,8 @@ export function createApp(
   // POST /__oa/oauth-store/copy (#1008): before any session read; 404
   // unless OAUTH_COPY_KEY is set (mcp/oauth-copy.ts decides).
   mountOAuthCopy(app);
+  // POST /__oa/do-copy: before any session read; 404 unless DO_COPY_KEY is set.
+  mountDoCopy(app);
   app.get(SKILL_PATH, serveSkill);
   app.get(SKILL_PART_PATH, serveSkillPart);
   app.get(UPGRADE_PATH, serveUpgrade);
