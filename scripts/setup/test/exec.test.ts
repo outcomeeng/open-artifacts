@@ -10,4 +10,14 @@ describe("realDeps.exec", () => {
     );
     expect(r.code).toBe(0);
   });
+
+  it("returns a stdout larger than Node's default 1 MiB maxBuffer whole", async () => {
+    const size = 3 * 1024 * 1024;
+    const r = await realDeps().exec(process.execPath, [
+      "-e",
+      `process.stdout.write("y".repeat(${size}))`,
+    ]);
+    expect(r.code).toBe(0);
+    expect(r.stdout.length).toBe(size);
+  });
 });

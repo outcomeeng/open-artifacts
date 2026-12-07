@@ -208,8 +208,14 @@ export function realDeps(): Deps {
     exec: (cmd, args, opts) =>
       new Promise((resolve) => {
         const env = { ...childEnv(process.env), ...opts?.env };
-        const child = execFile(cmd, args, { env }, (err, stdout, stderr) =>
-          resolve({ code: err ? Number(err.code) || 1 : 0, stdout, stderr }),
+        // No output cap: Node's default 1 MiB maxBuffer kills the child and
+        // truncates stdout, which a D1 export or a long listing exceeds.
+        const child = execFile(
+          cmd,
+          args,
+          { env, maxBuffer: Number.POSITIVE_INFINITY },
+          (err, stdout, stderr) =>
+            resolve({ code: err ? Number(err.code) || 1 : 0, stdout, stderr }),
         );
         // EPIPE is expected when the child exits without reading stdin; the exit code comes from the callback.
         child.stdin?.on("error", () => {});
